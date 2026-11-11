@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: vortex-edge-telemetry
+    runtime: python
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "python run_platform.py"
+    plan: free
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_KEY
+        sync: false
+      - key: SUPABASE_ENABLED
+        value: "true"

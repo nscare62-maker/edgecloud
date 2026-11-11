@@ -40,10 +40,11 @@ def main():
         print("[INFO] Production Frontend SPA loaded and mounted at /")
 
     # Start Uvicorn
+    port = int(os.environ.get("PORT", 8000))
     uvicorn.run(
         "backend.main:app",
         host="0.0.0.0",
-        port=8000,
+        port=port,
         log_level="info",
         reload=False
     )
