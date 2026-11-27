@@ -22,6 +22,9 @@ import {
 } from './types';
 
 import {
+  fetchAuthStatus,
+  createAuthSession,
+  logoutAuthSession,
   fetchRecentTelemetry,
   fetchAlerts,
   acknowledgeAlert,
@@ -33,8 +36,16 @@ import {
   fetchEdgeStatus,
   fetchWorkloadStatus,
 } from './services/api';
+import { ShieldCheck, Lock } from 'lucide-react';
 
 export const App: React.FC = () => {
+  const [authChecking, setAuthChecking] = useState<boolean>(true);
+  const [authEnabled, setAuthEnabled] = useState<boolean>(false);
+  const [authenticated, setAuthenticated] = useState<boolean>(false);
+  const [apiKeyInput, setApiKeyInput] = useState<string>('');
+  const [authError, setAuthError] = useState<string>('');
+  const [authSubmitting, setAuthSubmitting] = useState<boolean>(false);
+
   const [currentTab, setCurrentTab] = useState<string>('dashboard');
   const [connected, setConnected] = useState<boolean>(false);
   const [latestPacket, setLatestPacket] = useState<TelemetryPacket | null>(null);
@@ -48,8 +59,22 @@ export const App: React.FC = () => {
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimeoutRef = useRef<number | null>(null);
 
+  // Check authentication status first
+  useEffect(() => {
+    fetchAuthStatus()
+      .then((res) => {
+        setAuthEnabled(res.auth_enabled);
+        setAuthenticated(res.authenticated);
+      })
+      .catch(() => {
+        setAuthenticated(false);
+      })
+      .finally(() => setAuthChecking(false));
+  }, []);
+
   // Initial Data Load
   useEffect(() => {
+    if (authChecking || (authEnabled && !authenticated)) return;
     async function loadInitialData() {
       try {
         const [recent, initialAlerts, initialEdge, initialWorkload] = await Promise.all([
@@ -70,11 +95,14 @@ export const App: React.FC = () => {
       }
     }
     loadInitialData();
-  }, []);
+  }, [authChecking, authEnabled, authenticated]);
 
   // WebSocket Connection
   useEffect(() => {
+    if (authChecking || (authEnabled && !authenticated)) return;
+    let disposed = false;
     function connectWS() {
+      if (disposed) return;
       // Build proper ws URL based on current host or proxy
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/ws/telemetry`;
@@ -168,10 +196,16 @@ export const App: React.FC = () => {
         }
       };
 
-      ws.onclose = () => {
-        console.log('[WEBSOCKET] Closed. Reconnecting in 2 seconds...');
+      ws.onclose = (ev) => {
         setConnected(false);
-        reconnectTimeoutRef.current = window.setTimeout(connectWS, 2000);
+        if (ev.code === 1008) {
+          setAuthenticated(false);
+          return;
+        }
+        if (!disposed) {
+          console.log('[WEBSOCKET] Closed. Reconnecting in 2 seconds...');
+          reconnectTimeoutRef.current = window.setTimeout(connectWS, 2000);
+        }
       };
 
       ws.onerror = (err) => {
@@ -183,19 +217,43 @@ export const App: React.FC = () => {
     connectWS();
 
     return () => {
+      disposed = true;
       if (wsRef.current) wsRef.current.close();
       if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
     };
-  }, []);
+  }, [authChecking, authEnabled, authenticated]);
 
   // Periodic status poll (every 4 seconds) to refresh edge and workload diagnostics
   useEffect(() => {
+    if (authChecking || (authEnabled && !authenticated)) return;
     const timer = setInterval(() => {
       fetchEdgeStatus().then(setEdgeStatus).catch(() => {});
       fetchWorkloadStatus().then(setWorkloadStatus).catch(() => {});
     }, 4000);
     return () => clearInterval(timer);
-  }, []);
+  }, [authChecking, authEnabled, authenticated]);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthSubmitting(true);
+    try {
+      await createAuthSession(apiKeyInput);
+      setAuthenticated(true);
+      setApiKeyInput('');
+    } catch (err: any) {
+      setAuthError(err?.message || 'Authentication failed');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleLockSession = async () => {
+    await logoutAuthSession().catch(() => {});
+    if (wsRef.current) wsRef.current.close();
+    setConnected(false);
+    setAuthenticated(false);
+  };
 
   // Handlers
   const handleAcknowledgeAlert = async (alertId: number) => {
@@ -270,6 +328,70 @@ export const App: React.FC = () => {
   const unacknowledgedCount = alerts.filter((a) => !a.acknowledged).length;
   const isEdgeOffline = edgeStatus?.simulated_offline || edgeStatus?.network_status === 'OFFLINE';
 
+  if (authChecking) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-stone-100 text-stone-700 font-mono text-sm">
+        Verifying platform security session...
+      </div>
+    );
+  }
+
+  if (authEnabled && !authenticated) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-stone-100 px-4 text-stone-900">
+        <div className="w-full max-w-md rounded-xl border border-stone-200 bg-white p-7 shadow-sm">
+          <div className="flex items-center space-x-3 mb-4">
+            <div className="w-10 h-10 rounded-lg bg-stone-900 flex items-center justify-center text-emerald-400">
+              <ShieldCheck className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="text-base font-bold tracking-tight text-stone-900">VORTEX EDGE</h1>
+              <p className="text-xs text-stone-500">Protected Operator Console</p>
+            </div>
+          </div>
+
+          <p className="text-xs text-stone-600 mb-5 leading-relaxed">
+            Authentication is enabled on this server. Enter your <code className="px-1.5 py-0.5 bg-stone-100 rounded font-mono text-stone-800">VORTEX_API_KEY</code> to unlock live telemetry, WebSocket streaming, and safety controls.
+          </p>
+
+          <form onSubmit={handleLogin} className="space-y-4">
+            <div>
+              <label className="block text-[11px] font-mono font-semibold text-stone-600 uppercase mb-1.5">
+                Operator API Key
+              </label>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-stone-400 absolute left-3 top-2.5" />
+                <input
+                  type="password"
+                  required
+                  autoFocus
+                  value={apiKeyInput}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  placeholder="Enter VORTEX_API_KEY"
+                  className="w-full pl-9 pr-3 py-2 text-sm font-mono rounded-lg border border-stone-300 bg-stone-50 text-stone-900 focus:outline-none focus:border-emerald-600"
+                />
+              </div>
+            </div>
+
+            {authError && (
+              <div className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2">
+                {authError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={authSubmitting}
+              className="w-full py-2.5 rounded-lg bg-stone-900 hover:bg-black text-white text-xs font-semibold tracking-wide transition cursor-pointer disabled:opacity-60"
+            >
+              {authSubmitting ? 'Verifying...' : 'Unlock Operator Dashboard'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-screen bg-stone-100/60 overflow-hidden text-stone-900">
       {/* Sidebar with dark graphite/stone styling (strictly no blue/purple) */}
@@ -290,6 +412,8 @@ export const App: React.FC = () => {
           anomalyRemainingTicks={remainingTicks}
           onClearAnomaly={handleClearAnomaly}
           onResetEmergency={handleResetEmergency}
+          authEnabled={authEnabled}
+          onLockSession={handleLockSession}
         />
 
         <main className="p-6 space-y-6 max-w-7xl mx-auto w-full">

@@ -9,6 +9,14 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
+      - key: VORTEX_ENV
+        value: production
+      - key: VORTEX_API_KEY
+        generateValue: true
+      - key: VORTEX_DEVICE_KEY
+        generateValue: true
+      - key: VORTEX_SESSION_SECRET
+        generateValue: true
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_KEY

@@ -7,14 +7,16 @@ time-series database persistence, edge gateway sync, and ML inference.
 import asyncio
 import json
 import os
+import secrets
 import time
 from contextlib import asynccontextmanager
 from typing import List, Dict, Any, Optional
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks, UploadFile, File, Body
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks, UploadFile, File, Body, Depends, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, PlainTextResponse, HTMLResponse
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from backend.ml_engine import CloudMLEngine
 from backend.db import CloudDatabase
@@ -22,7 +24,25 @@ from backend.models import (
     TelemetryPayload,
     AnomalyInjectionRequest,
     EdgeSyncBatch,
-    NetworkToggleRequest
+    NetworkToggleRequest,
+    AuthSessionRequest,
+    DatasetTextRequest,
+    SupabaseConfigRequest,
+)
+from backend.security import (
+    SESSION_COOKIE_NAME,
+    RateLimiter,
+    create_session_token,
+    get_api_key,
+    is_auth_enabled,
+    is_production,
+    require_device_auth,
+    require_operator_auth,
+    require_strict_admin,
+    sanitize_env_value,
+    validate_supabase_url,
+    verify_operator_credentials,
+    verify_websocket_auth,
 )
 from simulator.sensor_engine import IndustrialSensorSimulator
 from edge.gateway import EdgeGateway
@@ -242,27 +262,127 @@ async def lifespan(app: FastAPI):
     if streaming_task:
         streaming_task.cancel()
 
+_prod_mode = is_production()
 app = FastAPI(
     title="Edge-Cloud Live Industrial Anomaly Detection Platform",
     description="High-performance edge-to-cloud telemetry and multi-tiered anomaly detection core.",
     version="1.0.0",
-    lifespan=lifespan
+    lifespan=lifespan,
+    docs_url=None if _prod_mode else "/docs",
+    redoc_url=None if _prod_mode else "/redoc",
+    openapi_url=None if _prod_mode else "/openapi.json",
 )
 
-# Enable CORS for frontend development
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+
+        proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+        if proto == "https":
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+
+        path = request.url.path
+        if not (path.startswith("/docs") or path.startswith("/redoc") or path == "/openapi.json"):
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; "
+                "script-src 'self'; "
+                "style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; "
+                "font-src 'self' data:; "
+                "connect-src 'self' ws: wss:; "
+                "object-src 'none'; "
+                "base-uri 'self'; "
+                "frame-ancestors 'none'"
+            )
+        return response
+
+
+app.add_middleware(SecurityHeadersMiddleware)
+
+# Restrictive CORS policy (same-origin served in production unless ALLOWED_ORIGINS configured)
+_raw_origins = os.getenv("ALLOWED_ORIGINS", "").strip()
+if _raw_origins:
+    _allowed_origins = [o.strip().rstrip("/") for o in _raw_origins.split(",") if o.strip() and o.strip() != "*"]
+elif _prod_mode:
+    _allowed_origins = []
+else:
+    _allowed_origins = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+    ]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Key", "X-Device-Key"],
 )
+
+# Rate limiters
+_auth_limiter = RateLimiter(max_requests=10, window_seconds=60, scope="auth")
+_telemetry_limiter = RateLimiter(max_requests=120, window_seconds=10, scope="telemetry")
+_upload_limiter = RateLimiter(max_requests=10, window_seconds=60, scope="upload")
+_heavy_ops_limiter = RateLimiter(max_requests=10, window_seconds=60, scope="heavy_ops")
+
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
+MAX_DATASET_ROWS = 5000
+
+# ----------------- Authentication APIs -----------------
+
+@app.get("/api/auth/status")
+def get_auth_status(request: Request):
+    enabled = is_auth_enabled()
+    return {
+        "auth_enabled": enabled,
+        "authenticated": verify_operator_credentials(request) if enabled else True,
+    }
+
+
+@app.post("/api/auth/session", dependencies=[Depends(_auth_limiter)])
+def create_auth_session(req: AuthSessionRequest, request: Request, response: Response):
+    api_key = get_api_key()
+    if not api_key:
+        return {"status": "auth_disabled", "authenticated": True}
+    if not secrets.compare_digest(req.api_key.strip(), api_key):
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+    token = create_session_token(role="operator", ttl_seconds=86400)
+    is_https = request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="strict",
+        secure=is_https,
+        max_age=86400,
+        path="/",
+    )
+    return {"status": "authenticated", "authenticated": True}
+
+
+@app.post("/api/auth/logout")
+def clear_auth_session(response: Response):
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return {"status": "logged_out"}
+
 
 # ----------------- REST & WebSocket APIs -----------------
 
 @app.websocket("/ws/telemetry")
 async def websocket_telemetry_endpoint(websocket: WebSocket):
     """Real-time bi-directional WebSocket connection for industrial UI."""
+    if not await verify_websocket_auth(websocket):
+        await websocket.close(code=1008, reason="Authentication required")
+        return
+
     await ws_manager.connect(websocket)
     try:
         # Send initial handshake with recent history and system metadata
@@ -297,12 +417,12 @@ async def websocket_telemetry_endpoint(websocket: WebSocket):
         print(f"[WEBSOCKET] Error: {e}")
         ws_manager.disconnect(websocket)
 
-@app.get("/api/telemetry/recent")
-def get_recent_telemetry(limit: int = 60):
+@app.get("/api/telemetry/recent", dependencies=[Depends(require_operator_auth)])
+def get_recent_telemetry(limit: int = Query(60, ge=1, le=500)):
     """Fetches recent historical telemetry for charts."""
     return cloud_db.get_recent_telemetry(limit=limit)
 
-@app.post("/api/telemetry")
+@app.post("/api/telemetry", dependencies=[Depends(require_device_auth), Depends(_telemetry_limiter)])
 async def ingest_telemetry(payload: TelemetryPayload):
     """
     Direct ingestion endpoint for physical ESP32 or external sensor hardware.
@@ -326,7 +446,7 @@ async def ingest_telemetry(payload: TelemetryPayload):
     await ws_manager.broadcast(result)
     return {"status": "ingested", "record": result}
 
-@app.get("/api/hardware/status")
+@app.get("/api/hardware/status", dependencies=[Depends(require_operator_auth)])
 def get_hardware_status():
     """Returns heartbeat status of physical ESP32 microcontroller."""
     is_live = bool(
@@ -342,12 +462,12 @@ def get_hardware_status():
         "packet_count": hardware_status["packet_count"]
     }
 
-@app.get("/api/alerts")
-def get_alerts(limit: int = 50, acknowledged: Optional[bool] = None):
+@app.get("/api/alerts", dependencies=[Depends(require_operator_auth)])
+def get_alerts(limit: int = Query(50, ge=1, le=500), acknowledged: Optional[bool] = None):
     """Returns alerts logged across all tiers."""
     return cloud_db.get_alerts(limit=limit, acknowledged=acknowledged)
 
-@app.post("/api/alerts/{alert_id}/acknowledge")
+@app.post("/api/alerts/{alert_id}/acknowledge", dependencies=[Depends(require_operator_auth)])
 async def acknowledge_alert(alert_id: int):
     """Marks an alert as acknowledged by plant operator."""
     success = cloud_db.acknowledge_alert(alert_id)
@@ -360,7 +480,7 @@ async def acknowledge_alert(alert_id: int):
     })
     return {"status": "success", "alert_id": alert_id}
 
-@app.post("/api/simulator/anomaly")
+@app.post("/api/simulator/anomaly", dependencies=[Depends(require_operator_auth)])
 async def inject_anomaly(req: AnomalyInjectionRequest):
     """Injects simulated anomaly (Tier 1, Tier 2, Tier 3, or Freeze)."""
     sensor_sim.set_anomaly(req.anomaly_type, duration_seconds=req.duration_seconds)
@@ -375,7 +495,7 @@ async def inject_anomaly(req: AnomalyInjectionRequest):
         "duration_seconds": req.duration_seconds
     }
 
-@app.post("/api/simulator/clear")
+@app.post("/api/simulator/clear", dependencies=[Depends(require_operator_auth)])
 async def clear_anomaly():
     """Resets simulator to nominal operation."""
     sensor_sim.clear_anomaly()
@@ -385,7 +505,7 @@ async def clear_anomaly():
     })
     return {"status": "cleared", "mode": "NOMINAL"}
 
-@app.post("/api/simulator/toggle-auto")
+@app.post("/api/simulator/toggle-auto", dependencies=[Depends(require_operator_auth)])
 def toggle_auto_random_anomalies():
     """Toggles intermittent automatic random anomaly injection."""
     sensor_sim.auto_random_anomalies = not sensor_sim.auto_random_anomalies
@@ -394,7 +514,7 @@ def toggle_auto_random_anomalies():
         "auto_random_anomalies": sensor_sim.auto_random_anomalies
     }
 
-@app.post("/api/edge/network-toggle")
+@app.post("/api/edge/network-toggle", dependencies=[Depends(require_operator_auth)])
 async def toggle_edge_network(req: NetworkToggleRequest):
     """
     Simulates edge network disconnect / reconnect.
@@ -411,7 +531,7 @@ async def toggle_edge_network(req: NetworkToggleRequest):
     await ws_manager.broadcast(status_payload)
     return status_payload
 
-@app.post("/api/edge/trigger-sync")
+@app.post("/api/edge/trigger-sync", dependencies=[Depends(require_operator_auth)])
 async def trigger_edge_sync(background_tasks: BackgroundTasks):
     """
     Flushes local SQLite ring-buffer to cloud in chronological batches.
@@ -422,7 +542,7 @@ async def trigger_edge_sync(background_tasks: BackgroundTasks):
     background_tasks.add_task(do_sync)
     return {"status": "sync_initiated", "pending_before_sync": edge_gw.buffer.get_pending_sync_count()}
 
-@app.post("/api/actuators/reset")
+@app.post("/api/actuators/reset", dependencies=[Depends(require_operator_auth)])
 async def reset_emergency_shutoff():
     """Manually clears emergency shutoff valve latch."""
     edge_gw.actuators.reset_emergency_shutoff()
@@ -432,17 +552,17 @@ async def reset_emergency_shutoff():
     })
     return {"status": "reset", "actuators": edge_gw.actuators.get_status()}
 
-@app.get("/api/edge/status")
+@app.get("/api/edge/status", dependencies=[Depends(require_operator_auth)])
 def get_edge_status():
     """Returns edge gateway node health and buffer count."""
     return edge_gw.get_status()
 
-@app.get("/api/workload/status")
+@app.get("/api/workload/status", dependencies=[Depends(require_operator_auth)])
 def get_workload_status():
     """Returns dynamic workload distribution engine metrics."""
     return edge_gw.workload.get_status()
 
-@app.get("/api/ml/status")
+@app.get("/api/ml/status", dependencies=[Depends(require_operator_auth)])
 def get_ml_status():
     """Returns Isolation Forest model metrics."""
     return {
@@ -454,7 +574,7 @@ def get_ml_status():
         "training_time_sec": cloud_ml.training_time_sec,
     }
 
-@app.post("/api/ml/retrain")
+@app.post("/api/ml/retrain", dependencies=[Depends(require_operator_auth), Depends(_heavy_ops_limiter)])
 def retrain_ml_model():
     """Retrains Tier 3 Isolation Forest model using recent database telemetry."""
     recent = cloud_db.get_recent_telemetry(limit=500)
@@ -465,49 +585,65 @@ def retrain_ml_model():
     result = cloud_ml.retrain(recent)
     return result
 
-@app.post("/api/benchmark/run")
-def run_latency_benchmark(iterations: int = 50):
+@app.post("/api/benchmark/run", dependencies=[Depends(require_operator_auth), Depends(_heavy_ops_limiter)])
+def run_latency_benchmark(iterations: int = Query(50, ge=10, le=100)):
     """Executes microsecond-resolution SLA latency profiling across all tiers."""
     from backend.benchmark import PipelineBenchmarkRunner
-    runner = PipelineBenchmarkRunner(iterations=min(100, max(10, iterations)))
+    runner = PipelineBenchmarkRunner(iterations=iterations)
     return runner.run_benchmark()
 
 # ----------------- Dataset Upload & Offline Batch Analyzer -----------------
 from backend.dataset_analyzer import DatasetAnalyzer
 dataset_analyzer = DatasetAnalyzer()
 
-@app.post("/api/dataset/upload")
+@app.post("/api/dataset/upload", dependencies=[Depends(require_operator_auth), Depends(_upload_limiter)])
 async def upload_and_analyze_dataset(file: UploadFile = File(...)):
-    """Receives uploaded CSV or JSON dataset and batch-processes it through Tiers 1, 2, and 3."""
-    contents = (await file.read()).decode("utf-8", errors="replace")
-    if file.filename and file.filename.endswith(".json"):
-        data = json.loads(contents)
-        if isinstance(data, list):
-            rows = data
-        else:
-            rows = data.get("rows", [])
+    """Receives uploaded CSV or JSON dataset (max 5 MB / 5000 rows) and batch-processes it."""
+    raw_chunks = []
+    total_bytes = 0
+    while True:
+        chunk = await file.read(1024 * 256)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Uploaded dataset exceeds 5 MB limit")
+        raw_chunks.append(chunk)
+
+    contents = b"".join(raw_chunks).decode("utf-8", errors="replace")
+    if file.filename and file.filename.lower().endswith(".json"):
+        try:
+            data = json.loads(contents)
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=400, detail="Invalid JSON dataset format")
+        rows = data if isinstance(data, list) else data.get("rows", [])
+        if not isinstance(rows, list):
+            raise HTTPException(status_code=400, detail="JSON dataset must contain a list of rows")
     else:
         rows = dataset_analyzer.parse_csv(contents)
-    
+
+    if len(rows) > MAX_DATASET_ROWS:
+        raise HTTPException(status_code=413, detail=f"Dataset exceeds maximum {MAX_DATASET_ROWS} rows")
     return dataset_analyzer.analyze_dataset(rows)
 
-@app.post("/api/dataset/analyze-text")
-async def analyze_dataset_text(payload: Dict[str, Any] = Body(...)):
+@app.post("/api/dataset/analyze-text", dependencies=[Depends(require_operator_auth), Depends(_upload_limiter)])
+async def analyze_dataset_text(payload: DatasetTextRequest):
     """Analyzes raw CSV text or array of rows directly."""
-    csv_text = payload.get("csv_text")
-    if csv_text:
-        rows = dataset_analyzer.parse_csv(csv_text)
+    if payload.csv_text:
+        rows = dataset_analyzer.parse_csv(payload.csv_text)
     else:
-        rows = payload.get("rows", [])
+        rows = payload.rows or []
+    if len(rows) > MAX_DATASET_ROWS:
+        raise HTTPException(status_code=413, detail=f"Dataset exceeds maximum {MAX_DATASET_ROWS} rows")
     return dataset_analyzer.analyze_dataset(rows)
 
-@app.get("/api/dataset/sample-csv")
+@app.get("/api/dataset/sample-csv", dependencies=[Depends(require_operator_auth)])
 def get_sample_csv():
     """Returns sample industrial telemetry CSV for instant 1-click testing."""
     csv_str = DatasetAnalyzer.generate_sample_csv()
     return PlainTextResponse(content=csv_str, media_type="text/csv")
 
-@app.get("/api/system/status")
+@app.get("/api/system/status", dependencies=[Depends(require_operator_auth)])
 def get_system_status():
     """Comprehensive system-wide diagnostic status."""
     db_stats = cloud_db.get_stats()
@@ -522,6 +658,11 @@ def get_system_status():
             "model_version": cloud_ml.model_version,
             "is_fitted": cloud_ml.is_fitted
         },
+        "security": {
+            "auth_enabled": is_auth_enabled(),
+            "device_key_configured": bool(os.getenv("VORTEX_DEVICE_KEY", "").strip()),
+            "production_mode": _prod_mode,
+        },
         "simulator": {
             "device_id": sensor_sim.device_id,
             "active_anomaly": sensor_sim.active_anomaly,
@@ -530,36 +671,37 @@ def get_system_status():
         }
     }
 
-@app.get("/api/supabase/status")
+@app.get("/api/supabase/status", dependencies=[Depends(require_operator_auth)])
 def get_supabase_status():
     if cloud_db.supabase:
         return cloud_db.supabase.get_status()
     return {"status": "unsupported", "message": "Supabase sync module not loaded"}
 
-@app.post("/api/supabase/test")
+@app.post("/api/supabase/test", dependencies=[Depends(require_operator_auth), Depends(_heavy_ops_limiter)])
 def test_supabase_connection():
     if cloud_db.supabase:
         return cloud_db.supabase.test_connection()
     return {"status": "unsupported", "message": "Supabase sync module not loaded"}
 
-@app.post("/api/supabase/config")
-def configure_supabase(payload: Dict[str, Any] = Body(...)):
-    url = payload.get("supabase_url", "").strip()
-    key = payload.get("supabase_key", "").strip()
-    enabled = payload.get("enabled", True)
-    
+@app.post("/api/supabase/config", dependencies=[Depends(require_strict_admin), Depends(_heavy_ops_limiter)])
+def configure_supabase(payload: SupabaseConfigRequest):
+    url = validate_supabase_url(payload.supabase_url)
+    key = sanitize_env_value(payload.supabase_key, "supabase_key")
+    enabled = bool(payload.enabled)
+
     if cloud_db.supabase:
-        cloud_db.supabase.url = url.rstrip("/")
+        cloud_db.supabase.url = url
         cloud_db.supabase.key = key
-        cloud_db.supabase.enabled = bool(enabled)
-        
-        env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
-        try:
-            with open(env_path, "w", encoding="utf-8") as f:
-                f.write(f"SUPABASE_URL={url}\nSUPABASE_KEY={key}\nSUPABASE_ENABLED={'true' if enabled else 'false'}\n")
-        except Exception as e:
-            print(f"[ENV SAVE ERROR] {e}")
-            
+        cloud_db.supabase.enabled = enabled
+
+        if os.getenv("ALLOW_RUNTIME_ENV_WRITE", "").lower() in ("1", "true", "yes"):
+            env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+            try:
+                with open(env_path, "w", encoding="utf-8") as f:
+                    f.write(f"SUPABASE_URL={url}\nSUPABASE_KEY={key}\nSUPABASE_ENABLED={'true' if enabled else 'false'}\n")
+            except Exception as e:
+                print(f"[ENV SAVE ERROR] {e}")
+
         test_res = cloud_db.supabase.test_connection()
         return {
             "status": "updated",
@@ -567,6 +709,150 @@ def configure_supabase(payload: Dict[str, Any] = Body(...)):
             "supabase_status": cloud_db.supabase.get_status()
         }
     return {"status": "error", "message": "Supabase module not loaded"}
+
+@app.get("/mobile/app.js")
+async def mobile_telemetry_script():
+    js_content = """
+let isStreaming = false;
+let streamTimer = null;
+let currentTemp = 32.0;
+let currentVib = 0.15;
+let tickCount = 0;
+
+function appendLog(msg) {
+  const box = document.getElementById('logBox');
+  const line = document.createElement('div');
+  line.textContent = msg;
+  box.prepend(line);
+  while (box.children.length > 50) {
+    box.removeChild(box.lastChild);
+  }
+}
+
+function updateTemp(val) {
+  currentTemp = parseFloat(val);
+  document.getElementById('tempDisp').textContent = currentTemp.toFixed(1) + '°C';
+}
+
+function setTemp(val) {
+  document.getElementById('tempSlider').value = val;
+  updateTemp(val);
+}
+
+function attachMotionListener() {
+  let lastX = 0, lastY = 0, lastZ = 0;
+  window.addEventListener('devicemotion', (e) => {
+    const acc = e.accelerationIncludingGravity || e.acceleration;
+    if (acc) {
+      const dx = (acc.x || 0) - lastX;
+      const dy = (acc.y || 0) - lastY;
+      const dz = (acc.z || 0) - lastZ;
+      const delta = Math.sqrt(dx*dx + dy*dy + dz*dz) / 9.81;
+      currentVib = Math.max(0.12, Math.min(3.0, parseFloat(delta.toFixed(2))));
+      document.getElementById('vibDisp').textContent = currentVib.toFixed(2) + ' g';
+      lastX = acc.x || 0; lastY = acc.y || 0; lastZ = acc.z || 0;
+    }
+  });
+  appendLog('Motion sensor activated! Shake phone to vary vibration.');
+}
+
+function initMotion() {
+  if (typeof DeviceMotionEvent !== 'undefined') {
+    if (typeof DeviceMotionEvent.requestPermission === 'function') {
+      DeviceMotionEvent.requestPermission().then(resp => {
+        if (resp === 'granted') attachMotionListener();
+      });
+    } else {
+      attachMotionListener();
+    }
+  } else {
+    appendLog('DeviceMotionEvent not supported on this browser.');
+  }
+}
+
+async function sendPacket() {
+  tickCount++;
+  const deviceId = (document.getElementById('deviceId').value || 'mobile-node').trim();
+  const deviceKey = (document.getElementById('deviceKey').value || '').trim();
+  const payload = {
+    device_id: deviceId,
+    temperature: currentTemp,
+    humidity: 48.0,
+    pressure: 101.32,
+    vibration: currentVib
+  };
+  const headers = { 'Content-Type': 'application/json' };
+  if (deviceKey) headers['X-Device-Key'] = deviceKey;
+
+  try {
+    const res = await fetch('/api/telemetry', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload)
+    });
+    if (res.status === 401) {
+      document.getElementById('authCard').style.display = 'block';
+      appendLog('[AUTH] Server requires Device/Operator Key (HTTP 401).');
+      if (isStreaming) toggleStreaming();
+      return;
+    }
+    const data = await res.json();
+    const r = data.record;
+    const t1 = r.tier1 && r.tier1.triggered ? 'T1_FAIL' : 'T1_OK';
+    const t3 = r.tier3 && r.tier3.triggered
+      ? 'T3_ANOMALY (' + r.tier3.anomaly_score + ')'
+      : 'T3_OK (' + r.tier3.anomaly_score + ')';
+    appendLog('[#' + tickCount + '] Temp: ' + currentTemp + '°C | Vib: ' + currentVib + 'g -> ' + t1 + ' | ' + t3);
+
+    const badge = document.getElementById('statusBadge');
+    if ((r.tier1 && r.tier1.triggered) || (r.tier3 && r.tier3.triggered)) {
+      badge.className = 'badge badge-alert';
+      badge.textContent = 'ANOMALY DETECTED';
+    } else {
+      badge.className = 'badge badge-on';
+      badge.textContent = 'TRANSMITTING';
+    }
+  } catch (err) {
+    appendLog('Transmission error: ' + err.message);
+  }
+}
+
+function toggleStreaming() {
+  const btn = document.getElementById('toggleBtn');
+  const badge = document.getElementById('statusBadge');
+  if (!isStreaming) {
+    isStreaming = true;
+    btn.className = 'btn-stream btn-stop';
+    btn.textContent = 'STOP TRANSMITTING';
+    badge.className = 'badge badge-on';
+    badge.textContent = 'TRANSMITTING';
+    sendPacket();
+    streamTimer = setInterval(sendPacket, 1500);
+  } else {
+    isStreaming = false;
+    clearInterval(streamTimer);
+    btn.className = 'btn-stream btn-start';
+    btn.textContent = 'START TRANSMITTING';
+    badge.className = 'badge badge-off';
+    badge.textContent = 'IDLE';
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  document.getElementById('tempSlider').addEventListener('input', (e) => updateTemp(e.target.value));
+  document.querySelectorAll('[data-temp]').forEach((btn) => {
+    btn.addEventListener('click', () => setTemp(btn.getAttribute('data-temp')));
+  });
+  document.getElementById('motionBtn').addEventListener('click', initMotion);
+  document.getElementById('toggleBtn').addEventListener('click', toggleStreaming);
+  fetch('/api/auth/status').then(r => r.json()).then(d => {
+    if (d.auth_enabled && !d.authenticated) {
+      document.getElementById('authCard').style.display = 'block';
+    }
+  }).catch(() => {});
+});
+"""
+    return PlainTextResponse(content=js_content, media_type="application/javascript")
 
 @app.get("/mobile", response_class=HTMLResponse)
 async def mobile_telemetry_page():
@@ -578,60 +864,63 @@ async def mobile_telemetry_page():
   <title>Vortex Edge - Mobile Node</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-    body { background: #090d16; color: #f1f5f9; padding: 16px; min-height: 100vh; }
-    .card { background: #131d2e; border-radius: 14px; padding: 18px; margin-bottom: 14px; border: 1px solid #1e293b; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.3); }
-    h1 { font-size: 1.2rem; font-weight: 700; color: #10b981; margin-bottom: 4px; display: flex; align-items: center; gap: 8px; }
-    .sub { font-size: 0.78rem; color: #64748b; margin-bottom: 12px; }
+    body { background: #141413; color: #f5f5f4; padding: 16px; min-height: 100vh; }
+    .card { background: #1c1917; border-radius: 14px; padding: 18px; margin-bottom: 14px; border: 1px solid #292524; }
+    h1 { font-size: 1.2rem; font-weight: 700; color: #10b981; margin-bottom: 4px; }
+    .sub { font-size: 0.78rem; color: #a8a29e; margin-bottom: 12px; }
     .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
-    label { font-size: 0.85rem; color: #94a3b8; font-weight: 500; }
-    .val { font-size: 1.25rem; font-weight: 700; color: #38bdf8; font-family: monospace; }
+    label { font-size: 0.85rem; color: #d6d3d1; font-weight: 500; }
+    .val { font-size: 1.25rem; font-weight: 700; color: #10b981; font-family: monospace; }
     input[type=range] { width: 100%; margin: 8px 0; accent-color: #10b981; height: 6px; }
-    input[type=text] { width: 100%; background: #0a0f1d; border: 1px solid #334155; color: #f8fafc; padding: 10px 12px; border-radius: 8px; font-size: 0.9rem; margin-top: 4px; }
+    input[type=text], input[type=password] { width: 100%; background: #0c0a09; border: 1px solid #44403c; color: #fafaf9; padding: 10px 12px; border-radius: 8px; font-size: 0.9rem; margin-top: 4px; }
     .btn-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 0; }
-    button { padding: 10px; border-radius: 8px; border: none; font-weight: 600; font-size: 0.82rem; cursor: pointer; transition: 0.2s; }
-    .btn-sec { background: #1e293b; color: #cbd5e1; }
-    .btn-sec:active { background: #334155; }
+    button { padding: 10px; border-radius: 8px; border: none; font-weight: 600; font-size: 0.82rem; cursor: pointer; }
+    .btn-sec { background: #292524; color: #e7e5e4; }
     .btn-crit { background: #991b1b; color: #fecaca; }
     .btn-stream { width: 100%; padding: 14px; font-size: 1rem; margin-top: 8px; }
     .btn-start { background: #10b981; color: white; }
-    .btn-stop { background: #e11d48; color: white; }
+    .btn-stop { background: #dc2626; color: white; }
     .badge { padding: 4px 10px; border-radius: 9999px; font-size: 0.75rem; font-weight: 600; }
-    .badge-off { background: #1e293b; color: #94a3b8; }
+    .badge-off { background: #292524; color: #a8a29e; }
     .badge-on { background: #064e3b; color: #34d399; }
     .badge-alert { background: #7f1d1d; color: #fca5a5; }
-    .log-box { background: #060911; border-radius: 8px; padding: 10px; font-size: 0.75rem; font-family: monospace; max-height: 120px; overflow-y: auto; color: #94a3b8; }
-    .tip { font-size: 0.75rem; color: #64748b; line-height: 1.4; margin-top: 8px; }
-    code { background: #1e293b; color: #38bdf8; padding: 2px 6px; border-radius: 4px; font-size: 0.75rem; }
+    .log-box { background: #0c0a09; border-radius: 8px; padding: 10px; font-size: 0.75rem; font-family: monospace; max-height: 140px; overflow-y: auto; color: #a8a29e; }
+    .tip { font-size: 0.75rem; color: #a8a29e; line-height: 1.4; margin-top: 8px; }
   </style>
 </head>
 <body>
   <div class="card">
-    <h1>📱 Mobile Edge Node</h1>
-    <p class="sub">Stream your phone sensor & temperature data directly to Vortex Edge.</p>
-    <label>Device Identifier:</label>
-    <input type="text" id="deviceId" value="mobile-user-phone">
+    <h1>Mobile Edge Node</h1>
+    <p class="sub">Stream phone sensor &amp; temperature telemetry directly to Vortex Edge.</p>
+    <label for="deviceId">Device Identifier:</label>
+    <input type="text" id="deviceId" value="mobile-user-phone" maxlength="64">
+  </div>
+
+  <div class="card" id="authCard" style="display:none;">
+    <label for="deviceKey">Device / API Key (Server Auth Enabled):</label>
+    <input type="password" id="deviceKey" placeholder="Enter VORTEX_DEVICE_KEY or VORTEX_API_KEY">
   </div>
 
   <div class="card">
     <div class="row">
-      <label>🌡️ Phone Temperature</label>
+      <label for="tempSlider">Phone Temperature</label>
       <span class="val" id="tempDisp">32.0°C</span>
     </div>
-    <input type="range" id="tempSlider" min="20" max="55" step="0.5" value="32.0" oninput="updateTemp(this.value)">
+    <input type="range" id="tempSlider" min="20" max="55" step="0.5" value="32.0">
     <div class="btn-grid">
-      <button class="btn-sec" onclick="setTemp(30.0)">Normal 30°C</button>
-      <button class="btn-sec" onclick="setTemp(37.5)">Warm 37.5°C</button>
-      <button class="btn-crit" onclick="setTemp(43.0)">Critical 43°C 🔥</button>
+      <button class="btn-sec" type="button" data-temp="30.0">Normal 30°C</button>
+      <button class="btn-sec" type="button" data-temp="37.5">Warm 37.5°C</button>
+      <button class="btn-crit" type="button" data-temp="43.0">Critical 43°C</button>
     </div>
-    <p class="tip">💡 > 40°C trips Tier 1 Emergency Interlock on your PC dashboard!</p>
+    <p class="tip">&gt; 40°C trips Tier 1 Emergency Interlock on the dashboard.</p>
   </div>
 
   <div class="card">
     <div class="row">
-      <label>📳 Live Motion / Vibration</label>
+      <label>Live Motion / Vibration</label>
       <span class="val" id="vibDisp">0.15 g</span>
     </div>
-    <button class="btn-sec" style="width:100%" onclick="initMotion()">Enable Motion Sensor (Shake Phone)</button>
+    <button id="motionBtn" class="btn-sec" type="button" style="width:100%">Enable Motion Sensor (Shake Phone)</button>
     <p class="tip">Shake or tap your phone to observe physical vibration spike in real-time.</p>
   </div>
 
@@ -640,130 +929,21 @@ async def mobile_telemetry_page():
       <label>Status</label>
       <span id="statusBadge" class="badge badge-off">IDLE</span>
     </div>
-    <button id="toggleBtn" class="btn-stream btn-start" onclick="toggleStreaming()">START TRANSMITTING</button>
+    <button id="toggleBtn" class="btn-stream btn-start" type="button">START TRANSMITTING</button>
   </div>
 
   <div class="card">
     <label>Cloud Pipeline Response</label>
     <div id="logBox" class="log-box" style="margin-top:8px;">Ready to transmit...</div>
   </div>
-
-  <script>
-    let isStreaming = false;
-    let streamTimer = null;
-    let currentTemp = 32.0;
-    let currentVib = 0.15;
-    let tickCount = 0;
-
-    function updateTemp(val) {
-      currentTemp = parseFloat(val);
-      document.getElementById('tempDisp').innerText = currentTemp.toFixed(1) + '°C';
-    }
-
-    function setTemp(val) {
-      document.getElementById('tempSlider').value = val;
-      updateTemp(val);
-    }
-
-    function initMotion() {
-      if (typeof DeviceMotionEvent !== 'undefined') {
-        if (typeof DeviceMotionEvent.requestPermission === 'function') {
-          DeviceMotionEvent.requestPermission().then(resp => {
-            if (resp === 'granted') attachMotionListener();
-          });
-        } else {
-          attachMotionListener();
-        }
-      } else {
-        alert('DeviceMotionEvent not supported on this browser.');
-      }
-    }
-
-    function attachMotionListener() {
-      let lastX = 0, lastY = 0, lastZ = 0;
-      window.addEventListener('devicemotion', (e) => {
-        const acc = e.accelerationIncludingGravity || e.acceleration;
-        if (acc) {
-          const dx = (acc.x || 0) - lastX;
-          const dy = (acc.y || 0) - lastY;
-          const dz = (acc.z || 0) - lastZ;
-          const delta = Math.sqrt(dx*dx + dy*dy + dz*dz) / 9.81;
-          currentVib = Math.max(0.12, Math.min(3.0, parseFloat(delta.toFixed(2))));
-          document.getElementById('vibDisp').innerText = currentVib.toFixed(2) + ' g';
-          lastX = acc.x || 0; lastY = acc.y || 0; lastZ = acc.z || 0;
-        }
-      });
-      alert('Motion sensor activated! Shake phone to see vibration change.');
-    }
-
-    async function sendPacket() {
-      tickCount++;
-      const deviceId = document.getElementById('deviceId').value || 'mobile-node';
-      const payload = {
-        device_id: deviceId,
-        temperature: currentTemp,
-        humidity: 48.0,
-        pressure: 101.32,
-        vibration: currentVib
-      };
-
-      try {
-        const res = await fetch('/api/telemetry', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        const data = await res.json();
-        const r = data.record;
-        let t1 = r.tier1?.triggered ? '🚨 T1_FAIL' : '✓ T1_OK';
-        let t3 = r.tier3?.triggered ? `⚠️ T3_ANOMALY (${r.tier3.anomaly_score})` : `✓ T3_OK (${r.tier3.anomaly_score})`;
-        
-        const log = `[#${tickCount}] Temp: ${currentTemp}°C | Vib: ${currentVib}g -> ${t1} | ${t3}`;
-        const box = document.getElementById('logBox');
-        box.innerHTML = log + '<br>' + box.innerHTML;
-
-        const badge = document.getElementById('statusBadge');
-        if (r.tier1?.triggered || r.tier3?.triggered) {
-          badge.className = 'badge badge-alert';
-          badge.innerText = 'ANOMALY DETECTED';
-        } else {
-          badge.className = 'badge badge-on';
-          badge.innerText = 'TRANSMITTING';
-        }
-      } catch (err) {
-        document.getElementById('logBox').innerText = 'Transmission error: ' + err.message;
-      }
-    }
-
-    function toggleStreaming() {
-      const btn = document.getElementById('toggleBtn');
-      const badge = document.getElementById('statusBadge');
-      if (!isStreaming) {
-        isStreaming = true;
-        btn.className = 'btn-stream btn-stop';
-        btn.innerText = 'STOP TRANSMITTING';
-        badge.className = 'badge badge-on';
-        badge.innerText = 'TRANSMITTING';
-        sendPacket();
-        streamTimer = setInterval(sendPacket, 1500);
-      } else {
-        isStreaming = false;
-        clearInterval(streamTimer);
-        btn.className = 'btn-stream btn-start';
-        btn.innerText = 'START TRANSMITTING';
-        badge.className = 'badge badge-off';
-        badge.innerText = 'IDLE';
-      }
-    }
-  </script>
+  <script src="/mobile/app.js" defer></script>
 </body>
-</html>
-"""
+</html>"""
     return HTMLResponse(content=html_content)
 
 
 # Mount built frontend SPA
-dist_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "frontend", "dist")
+dist_dir = os.path.realpath(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "frontend", "dist"))
 if os.path.exists(dist_dir):
     assets_dir = os.path.join(dist_dir, "assets")
     if os.path.exists(assets_dir):
@@ -773,9 +953,9 @@ if os.path.exists(dist_dir):
     async def serve_spa(full_path: str):
         if full_path.startswith("api") or full_path.startswith("ws"):
             raise HTTPException(status_code=404, detail="API route not found")
-        file_path = os.path.join(dist_dir, full_path)
-        if os.path.isfile(file_path):
-            return FileResponse(file_path)
+        target_path = os.path.realpath(os.path.join(dist_dir, full_path))
+        if target_path.startswith(dist_dir + os.sep) and os.path.isfile(target_path):
+            return FileResponse(target_path)
         index_file = os.path.join(dist_dir, "index.html")
         if os.path.exists(index_file):
             return FileResponse(index_file)

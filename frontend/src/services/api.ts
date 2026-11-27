@@ -2,6 +2,37 @@ import type { TelemetryData, AlertLog, EdgeStatus, WorkloadStatus } from '../typ
 
 const API_BASE = '/api';
 
+export interface AuthStatus {
+  auth_enabled: boolean;
+  authenticated: boolean;
+}
+
+export async function fetchAuthStatus(): Promise<AuthStatus> {
+  const res = await fetch(`${API_BASE}/auth/status`, { credentials: 'same-origin' });
+  if (!res.ok) throw new Error('Failed to fetch auth status');
+  return res.json();
+}
+
+export async function createAuthSession(apiKey: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/auth/session`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ api_key: apiKey }),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.detail || 'Invalid API key');
+  }
+}
+
+export async function logoutAuthSession(): Promise<void> {
+  await fetch(`${API_BASE}/auth/logout`, {
+    method: 'POST',
+    credentials: 'same-origin',
+  });
+}
+
 export async function fetchRecentTelemetry(limit = 60): Promise<TelemetryData[]> {
   const res = await fetch(`${API_BASE}/telemetry/recent?limit=${limit}`);
   if (!res.ok) throw new Error('Failed to fetch recent telemetry');

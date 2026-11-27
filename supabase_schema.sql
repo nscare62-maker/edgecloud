@@ -1,6 +1,9 @@
 -- ============================================================================
--- VORTEX EDGE: SUPABASE POSTGRESQL SCHEMA MIGRATION
+-- VORTEX EDGE: SUPABASE POSTGRESQL SCHEMA MIGRATION (HARDENED RLS)
 -- Run this script in your Supabase Project -> SQL Editor -> New Query
+-- NOTE: Backend sync should use the server-side `service_role` key (in .env /
+-- Render environment variables, NEVER in client code) which safely bypasses
+-- RLS for automated telemetry & alert ingestion while blocking public writes.
 -- ============================================================================
 
 -- 1. Create Telemetry Time-Series Table
@@ -46,24 +49,25 @@ CREATE TABLE IF NOT EXISTS public.alert_logs (
 CREATE INDEX IF NOT EXISTS idx_alert_ts ON public.alert_logs(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_alert_device ON public.alert_logs(device_id);
 
--- 3. Row-Level Security (RLS) Configuration
--- Enable RLS for secure production access
+-- 3. Strict Row-Level Security (RLS) Configuration
 ALTER TABLE public.telemetry_history ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.alert_logs ENABLE ROW LEVEL SECURITY;
 
--- Allow read/write access via your Supabase anon / service role key
-CREATE POLICY "Allow public read telemetry" ON public.telemetry_history
-    FOR SELECT USING (true);
+-- Drop legacy overly permissive public write/read policies if upgrading
+DROP POLICY IF EXISTS "Allow public read telemetry" ON public.telemetry_history;
+DROP POLICY IF EXISTS "Allow service/anon insert telemetry" ON public.telemetry_history;
+DROP POLICY IF EXISTS "Allow public read alerts" ON public.alert_logs;
+DROP POLICY IF EXISTS "Allow service/anon insert alerts" ON public.alert_logs;
+DROP POLICY IF EXISTS "Allow acknowledge alerts" ON public.alert_logs;
 
-CREATE POLICY "Allow service/anon insert telemetry" ON public.telemetry_history
-    FOR INSERT WITH CHECK (true);
+-- Only authenticated Supabase dashboard users can read telemetry/alerts or acknowledge alerts.
+-- Unauthenticated `anon` requests cannot insert, modify, or scrape industrial telemetry.
+-- Backend server ingestion uses `service_role` (which bypasses RLS on the server).
+CREATE POLICY "Allow authenticated read telemetry" ON public.telemetry_history
+    FOR SELECT TO authenticated USING (true);
 
-CREATE POLICY "Allow public read alerts" ON public.alert_logs
-    FOR SELECT USING (true);
+CREATE POLICY "Allow authenticated read alerts" ON public.alert_logs
+    FOR SELECT TO authenticated USING (true);
 
-CREATE POLICY "Allow service/anon insert alerts" ON public.alert_logs
-    FOR INSERT WITH CHECK (true);
-
-CREATE POLICY "Allow acknowledge alerts" ON public.alert_logs
-    FOR UPDATE USING (true) WITH CHECK (true);
-
+CREATE POLICY "Allow authenticated acknowledge alerts" ON public.alert_logs
+    FOR UPDATE TO authenticated USING (true) WITH CHECK (true);

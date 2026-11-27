@@ -10,9 +10,10 @@
 const char* WIFI_SSID     = "YOUR_WIFI_SSID";
 const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
 
-// IP Address of the computer running this platform on your LAN
-const char* GATEWAY_URL   = "http://192.168.1.100:8000/api/telemetry";
-const char* DEVICE_ID     = "esp32-factory-node-01";
+// IP Address / HTTPS endpoint of the server running this platform
+const char* GATEWAY_URL    = "http://192.168.1.100:8000/api/telemetry"; // Use https:// + WiFiClientSecure for cloud deployments
+const char* DEVICE_ID      = "esp32-factory-node-01";
+const char* DEVICE_API_KEY = ""; // Set to VORTEX_DEVICE_KEY / VORTEX_API_KEY when server auth is enabled
 
 // ------------------- PIN ASSIGNMENTS -------------------
 #define PIN_LED           2   // Onboard Blue Status LED (Blinks on telemetry transmission)
@@ -136,6 +137,9 @@ void loop() {
       HTTPClient http;
       http.begin(GATEWAY_URL);
       http.addHeader("Content-Type", "application/json");
+      if (strlen(DEVICE_API_KEY) > 0) {
+        http.addHeader("X-Device-Key", DEVICE_API_KEY);
+      }
 
       int httpCode = http.POST(jsonString);
       if (httpCode == 200) {

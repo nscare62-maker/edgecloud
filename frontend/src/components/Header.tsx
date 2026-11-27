@@ -1,5 +1,5 @@
 import React from 'react';
-import { Activity, Wifi, WifiOff, Cpu, RefreshCw, AlertTriangle, ShieldCheck } from 'lucide-react';
+import { Activity, Wifi, WifiOff, RefreshCw, AlertTriangle, ShieldCheck, Lock } from 'lucide-react';
 import { EdgeStatus } from '../types';
 
 interface HeaderProps {
@@ -9,6 +9,8 @@ interface HeaderProps {
   anomalyRemainingTicks: number;
   onClearAnomaly: () => void;
   onResetEmergency: () => void;
+  authEnabled?: boolean;
+  onLockSession?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -18,6 +20,8 @@ export const Header: React.FC<HeaderProps> = ({
   anomalyRemainingTicks,
   onClearAnomaly,
   onResetEmergency,
+  authEnabled = false,
+  onLockSession,
 }) => {
   const isEdgeOffline = edgeStatus?.simulated_offline || edgeStatus?.network_status === 'OFFLINE';
   const pendingBuffer = edgeStatus?.pending_sync_count ?? 0;
@@ -115,6 +119,18 @@ export const Header: React.FC<HeaderProps> = ({
             <span className={`w-2.5 h-2.5 rounded-full ${connected ? 'bg-emerald-500 radar-live' : 'bg-stone-400'}`} />
             <span className="text-stone-500 font-medium">{connected ? 'Live 2Hz' : 'Connecting...'}</span>
           </div>
+
+          {authEnabled && (
+            <button
+              onClick={onLockSession}
+              title="Lock operator session"
+              className="flex items-center space-x-1.5 px-2.5 py-1.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100 font-semibold transition cursor-pointer"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+              <span>SECURED</span>
+              <Lock className="w-3 h-3 text-emerald-700" />
+            </button>
+          )}
         </div>
       </div>
     </header>

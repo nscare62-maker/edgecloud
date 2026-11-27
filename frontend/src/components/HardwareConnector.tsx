@@ -45,10 +45,11 @@ export const HardwareConnector: React.FC = () => {
 #include <Adafruit_MPU6050.h>
 #include <ArduinoJson.h>
 
-const char* WIFI_SSID     = "YOUR_WIFI_SSID";
-const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
-const char* GATEWAY_URL   = "http://192.168.1.100:8000/api/telemetry";
-const char* DEVICE_ID     = "esp32-factory-node-01";
+const char* WIFI_SSID      = "YOUR_WIFI_SSID";
+const char* WIFI_PASSWORD  = "YOUR_WIFI_PASSWORD";
+const char* GATEWAY_URL    = "http://192.168.1.100:8000/api/telemetry"; // Use https:// on cloud
+const char* DEVICE_ID      = "esp32-factory-node-01";
+const char* DEVICE_API_KEY = ""; // Set to VORTEX_DEVICE_KEY when auth enabled
 
 #define PIN_LED 2 // Onboard LED flashes on packet TX
 
@@ -57,6 +58,7 @@ void loop() {
   HTTPClient http;
   http.begin(GATEWAY_URL);
   http.addHeader("Content-Type", "application/json");
+  if (strlen(DEVICE_API_KEY) > 0) http.addHeader("X-Device-Key", DEVICE_API_KEY);
   int code = http.POST(payload);
   if (code == 200) {
     digitalWrite(PIN_LED, LOW); delay(40); digitalWrite(PIN_LED, HIGH);
